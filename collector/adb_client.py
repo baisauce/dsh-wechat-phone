@@ -12,6 +12,16 @@ import time
 
 NOTIF_PKG = "com.tencent.mm"
 
+# adb's "the transport is gone" wording. None of these strings contain the word
+# "error", which is exactly why the old check ("error" in stderr) swallowed them:
+# every call returned an empty string, the poll loop concluded "not in WeChat"
+# and the collector kept heart-beating while reading nothing at all. On
+# 2026-11-29 the phone sat unread for 11 hours like that.
+_DEVICE_LOST_RE = re.compile(
+    r"no devices|device .{0,48}not found|unauthorized|device offline|more than one device",
+    re.I,
+)
+
 
 class AdbError(RuntimeError):
     pass
@@ -42,8 +52,18 @@ class Adb:
             raise AdbError(f"adb timeout: {' '.join(args[:3])}") from e
         out = r.stdout.decode("utf-8", "replace")
         err = r.stderr.decode("utf-8", "replace")
-        if r.returncode != 0 and "error" in err.lower() and "daemon" not in err.lower():
-            raise AdbError(f"adb error: {err.strip()[:200]}")
+        if r.returncode != 0:
+            hint = err.strip()[:200]
+            low = err.lower()
+            # "daemon not running; starting now" is a notice, not a failure
+            if _DEVICE_LOST_RE.search(err):
+                raise AdbError(f"adb device lost: {hint or 'no device'}")
+            if "error" in low and "daemon" not in low:
+                raise AdbError(f"adb error: {hint}")
+            # Anything else that failed and produced nothing is still a failure:
+            # silently returning "" is what made a dead phone look like an idle chat.
+            if not out.strip() and "daemon" not in low:
+                raise AdbError(f"adb exit {r.returncode}: {hint or '(no stderr)'}")
         return out
 
     def shell(self, cmd: str, timeout: float | None = None) -> str:

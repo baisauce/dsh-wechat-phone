@@ -172,6 +172,11 @@ class Collector:
         self._self_fps: set[str] = set()     # fingerprints of self-side bubbles seen
         self._last_member_sender: str | None = None  # sticky group name for OCR parsing
         self._recovery_done = False
+        # adb-loss bookkeeping: a dropped cable used to be invisible (every adb
+        # call returned "" instead of raising), so the collector could sit blind
+        # for hours while heartbeats kept ticking. Now the first failure is loud.
+        self._adb_down_since: float | None = None
+        self._adb_last_nag = 0.0
         self._state_file = os.path.join(HERE, "state.json")
         self._load_state()
 
@@ -972,6 +977,11 @@ class Collector:
                 if self.gate.paused():
                     continue
                 focus = await asyncio.to_thread(self.adb.current_focus)
+                if self._adb_down_since is not None:
+                    log.info("adb is back after %ds (screen reads resumed)",
+                             int(time.time() - self._adb_down_since))
+                    self._adb_down_since = None
+                    self._adb_last_nag = 0.0
                 if "com.tencent.mm" not in focus:
                     await asyncio.to_thread(self.adb.wake)
                     await asyncio.to_thread(
@@ -1012,7 +1022,18 @@ class Collector:
                     while time.time() - start < 40 and self._reply_sent_ts < start:
                         await asyncio.sleep(1)
             except AdbError as e:
-                log.warning("poll adb error: %s", e)
+                now = time.time()
+                if self._adb_down_since is None:
+                    self._adb_down_since = now
+                    self._adb_last_nag = now
+                    log.error("ADB UNAVAILABLE - the phone is not reachable, no messages "
+                              "are being read: %s", e)
+                    log.error("retrying every 5s; check the cable and the phone's USB mode "
+                              "(another USB mode may expose ADB where this one does not)")
+                elif now - self._adb_last_nag >= 60:
+                    self._adb_last_nag = now
+                    log.error("ADB still unavailable for %ds: %s",
+                              int(now - self._adb_down_since), e)
                 await asyncio.sleep(5)
             except Exception:
                 log.exception("poll loop")
