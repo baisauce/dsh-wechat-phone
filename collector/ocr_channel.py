@@ -349,6 +349,82 @@ def extract_chat_messages(lines: list[Line], w: int, h: int,
     return kept
 
 
+def find_image_blocks(png_bytes: bytes, w: int, h: int,
+                      lines: list["Line"] | None = None,
+                      top_frac: float = 0.075, bottom_frac: float = 0.90,
+                      min_h: int = 60, min_w: int = 120) -> list[dict]:
+    """Picture / sticker bubbles as {top,bottom,left,right} boxes (screen pixels).
+
+    Pure OCR sees nothing inside a photo, so an image message used to be invisible;
+    worse, a sticker with baked-in text ("已老实") was read as a text message from
+    whoever spoke last. Rows are classified by COLOUR, not by edge energy: WeChat
+    draws text bubbles as white-on-grey (saturation 0), pictures are colourful, and
+    unlike a variance test that survives a long bubble full of glyphs
+    (measured 2026-11-30: a text row scored photo_frac 0.30, an image row 0.45).
+
+    Only the chat body is scanned: the avatar column (<13.5% width) is a photo too,
+    and the top bar / input bar are excluded by the y window.
+    """
+    img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    arr = np.asarray(img).astype(np.int16)
+    bg = np.median(arr[:, int(w * 0.93):int(w * 0.99)].reshape(-1, 3), axis=0)
+    lum = arr.mean(axis=2)
+    sat = arr.max(axis=2) - arr.min(axis=2)
+    x0, x1 = int(w * 0.135), int(w * 0.865)
+    near_bg = (np.abs(arr - bg).max(axis=2) <= 6)
+    near_white = (lum >= 250) & (sat <= 4)
+    photo = (~near_bg) & (~near_white)
+    color = sat > 10
+
+    photo_frac = photo[:, x0:x1].mean(axis=1)
+    color_frac = color[:, x0:x1].mean(axis=1)
+    row_img = (color_frac > 0.06) | (photo_frac > 0.60)
+    row_img[:int(h * top_frac)] = False
+    row_img[int(h * bottom_frac):] = False
+
+    runs: list[list[int]] = []
+    for y in np.where(row_img)[0]:
+        if runs and int(y) - runs[-1][1] <= 50:
+            runs[-1][1] = int(y)
+        else:
+            runs.append([int(y), int(y)])
+
+    def extent(a: int, b: int) -> tuple[int, int]:
+        seg = photo[a:b + 1, x0:x1]
+        cols = np.where(seg.mean(axis=0) > 0.20)[0]
+        if len(cols) == 0:
+            return (x0, x1 - 1)
+        return (x0 + int(cols[0]), x0 + int(cols[-1]))
+
+    boxes = [{"top": a, "bottom": b, "left": extent(a, b)[0], "right": extent(a, b)[1]}
+             for a, b in runs]
+
+    # A pale band inside one picture splits the run. Join neighbours only when the
+    # gap is small, the left edges line up, and no OCR text sits between them - a
+    # name label or a text bubble always breaks the merge (measured: two pictures
+    # separated by the "年轻的老石头" label 86px apart must stay separate).
+    if lines:
+        merged: list[dict] = []
+        for b in boxes:
+            prev = merged[-1] if merged else None
+            joinable = (
+                prev is not None
+                and b["top"] - prev["bottom"] <= 140
+                and abs(b["left"] - prev["left"]) <= 24
+                and not any(prev["bottom"] - 6 <= l.cy <= b["top"] + 6 for l in lines)
+            )
+            if joinable:
+                prev["bottom"] = b["bottom"]
+                prev["left"] = min(prev["left"], b["left"])
+                prev["right"] = max(prev["right"], b["right"])
+            else:
+                merged.append(dict(b))
+        boxes = merged
+
+    return [b for b in boxes
+            if b["bottom"] - b["top"] >= min_h and b["right"] - b["left"] >= min_w]
+
+
 def chat_input_point(w: int, h: int) -> tuple[int, int]:
     """Center of the WeChat input bar. NEVER the far-left column (voice/keyboard
     toggle icon lives there; tapping it switches WeChat into hold-to-talk mode)."""

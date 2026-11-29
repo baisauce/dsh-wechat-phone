@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import difflib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -177,6 +179,9 @@ class Collector:
         # for hours while heartbeats kept ticking. Now the first failure is loud.
         self._adb_down_since: float | None = None
         self._adb_last_nag = 0.0
+        # frame the last OCR pass came from (picture-bubble detection, see _parse_messages_sync)
+        self._last_png: bytes | None = None
+        self._last_png_ts = 0.0
         self._state_file = os.path.join(HERE, "state.json")
         self._load_state()
 
@@ -443,9 +448,46 @@ class Collector:
 
     # ---- screen helpers ------------------------------------------------------
     def _in_home_sync(self) -> tuple[bool, list]:
-        lines = oc.ocr_png(self.adb.screencap())
+        png = self.adb.screencap()
+        self._remember_png(png)
+        lines = oc.ocr_png(png)
         title = norm_title(oc.top_title(lines, self._w))
         return (bool(title) and title == self.home), lines
+
+    # ---- picture bubbles ---------------------------------------------------
+    def _remember_png(self, png: bytes) -> None:
+        """Keep the frame that the last OCR pass came from.
+
+        Picture bubbles are found on pixels, so the parser needs the PNG the lines
+        were read from. Threading it through every call site would touch a dozen
+        signatures; the loop is strictly grab-then-parse, so a short TTL is enough
+        and a stale frame is dropped rather than mis-attributed.
+        """
+        self._last_png = png
+        self._last_png_ts = time.time()
+
+    def _encode_images(self, blocks: list[dict], png: bytes, limit: int = 2) -> list[str]:
+        """Crop the picture bubbles and return base64 JPEGs, small enough for the bridge.
+
+        Screens are 1200px wide; a PNG crop is ~0.5 MB and the websocket frame cap is
+        2 MB, so encode as JPEG at 720px max edge (~40-60 KB each, still legible).
+        """
+        out: list[str] = []
+        for b in blocks[:limit]:
+            try:
+                from PIL import Image
+                img = Image.open(io.BytesIO(png)).convert("RGB")
+                crop = img.crop((max(0, b["left"] - 2), max(0, b["top"] - 2),
+                                 min(img.width, b["right"] + 2), min(img.height, b["bottom"] + 2)))
+                if crop.width > 720:
+                    ratio = 720.0 / crop.width
+                    crop = crop.resize((720, max(1, int(crop.height * ratio))))
+                buf = io.BytesIO()
+                crop.save(buf, format="JPEG", quality=80, optimize=True)
+                out.append(base64.b64encode(buf.getvalue()).decode())
+            except Exception as e:
+                log.warning("image encode failed: %s", e)
+        return out
 
     def _goto_home_sync(self) -> bool:
         """Return to the home chat WITHOUT ever BACKing out of WeChat:
@@ -487,7 +529,7 @@ class Collector:
             self._seen = dict(newest)
 
     # ---- screen capture seam + upward collection ---------------------------
-    def _parse_messages_sync(self, lines: list) -> list[dict]:
+    def _parse_messages_sync(self, lines: list, png: bytes | None = None) -> list[dict]:
         """Parse bubbles, carrying the last real member name across screens.
 
         WeChat paints a sender label only above the FIRST bubble of a consecutive
@@ -495,7 +537,23 @@ class Collector:
         used to be filed under the generic "群友" name — which is what made AstrBot's
         memory record real members (including the persona's "father") as an anonymous
         group member. Hand the last name actually read to the parser as the fallback.
+
+        Pictures are handled here too: a photo has no OCR text, and a sticker with
+        baked-in text ("已老实") reads as a text message from whoever spoke last.
+        Blocks are found on the pixels, their inner text is dropped, and each block
+        is hung on the message it belongs to so a mention can carry the picture.
         """
+        png = png if png is not None else getattr(self, "_last_png", None)
+        fresh = (time.time() - getattr(self, "_last_png_ts", 0)) < 8
+        blocks: list[dict] = []
+        if png and fresh:
+            try:
+                blocks = oc.find_image_blocks(png, self._w, self._h, lines)
+            except Exception as e:
+                log.warning("image block detect failed: %s", e)
+        if blocks:
+            lines = [l for l in lines
+                     if not any(b["top"] - 4 <= l.cy <= b["bottom"] + 4 for b in blocks)]
         msgs = oc.extract_chat_messages(lines, self._w, self._h,
                                         bot_names=self.nicknames,
                                         last_sender=self._last_member_sender,
@@ -511,11 +569,33 @@ class Collector:
             sender = m.get("sender")
             if not m["is_self"] and sender and sender not in self.nicknames:
                 self._last_member_sender = sender
+        self._attach_images(msgs, blocks, png)
         return msgs
+
+    def _attach_images(self, msgs: list[dict], blocks: list[dict], png: bytes | None) -> None:
+        """Hang each picture on the message it belongs to.
+
+        In a chat window a picture sits between two text bubbles. People usually
+        post the picture first and the question second ("@我 这图里是什么"), so the
+        preference is the FIRST message below the block; only when nothing follows
+        close enough does it belong to the message above.
+        """
+        if not blocks or png is None:
+            return
+        for b in blocks:
+            below = next((m for m in msgs if m["y"] > b["bottom"]), None)
+            if below is not None and below["y"] - b["bottom"] < 300:
+                below.setdefault("images", []).append({"box": b, "png": png})
+                continue
+            above = [m for m in msgs if m["y"] < b["top"]]
+            if above and b["top"] - above[-1]["y"] < 200:
+                above[-1].setdefault("images", []).append({"box": b, "png": png})
 
     def _screen_msgs_sync(self) -> list[dict]:
         """One screen of messages; taps the unread pill first when the view is not at bottom."""
-        lines = oc.ocr_png(self.adb.screencap())
+        png = self.adb.screencap()
+        self._remember_png(png)
+        lines = oc.ocr_png(png)
         import re as _re
         pill = [l for l in lines
                 if _re.search(r"(new messages|条新消息|条消息)", l.text)
@@ -523,8 +603,10 @@ class Collector:
         if pill:
             self.adb.tap(int(pill[0].cx), int(pill[0].cy))
             time.sleep(1.0)
-            lines = oc.ocr_png(self.adb.screencap())
-        return self._parse_messages_sync(lines)
+            png = self.adb.screencap()
+            self._remember_png(png)
+            lines = oc.ocr_png(png)
+        return self._parse_messages_sync(lines, png)
 
     def _collect_upward_sync(self, max_pages: int) -> list[dict]:
         """Scroll up collecting pages, then return to the bottom.
@@ -604,7 +686,9 @@ class Collector:
         def sig(ls: list) -> str:
             return "|".join(sorted(l.text for l in ls if l.cy > self._h * 0.55)[:6])
 
-        lines = oc.ocr_png(self.adb.screencap())
+        png = self.adb.screencap()
+        self._remember_png(png)
+        lines = oc.ocr_png(png)
         # With unread messages WeChat parks the viewport in history and swiping up
         # walks through them slowly; the pill jumps straight to the newest.
         import re as _re
@@ -614,13 +698,17 @@ class Collector:
         if pill:
             self.adb.tap(int(pill[0].cx), int(pill[0].cy))
             time.sleep(1.0)
-            lines = oc.ocr_png(self.adb.screencap())
+            png = self.adb.screencap()
+            self._remember_png(png)
+            lines = oc.ocr_png(png)
         for _ in range(max(1, max_pulls)):
             before = sig(lines)
             self.adb.swipe(self._w // 2, int(self._h * 0.80),
                            self._w // 2, int(self._h * 0.30), 300)
             time.sleep(0.8)
-            lines = oc.ocr_png(self.adb.screencap())
+            png = self.adb.screencap()
+            self._remember_png(png)
+            lines = oc.ocr_png(png)
             if sig(lines) == before:
                 break
         self._bottom_ts, self._bottom_ok = time.time(), True
@@ -841,6 +929,15 @@ class Collector:
                 "sender": m.get("sender") or "群友", "text": m["text"],
                 "at": self._is_at(m["text"]), "msg_id": k, "ts": int(time.time()),
             }
+            # pictures the message refers to ("@我 这图里是什么"): the bridge hands
+            # them to AstrBot as Image components, so the model can actually look
+            imgs = m.get("images") or []
+            if imgs:
+                encoded = self._encode_images([i["box"] for i in imgs], imgs[0]["png"])
+                if encoded:
+                    payload["images"] = encoded
+                    log.info("  + %d picture(s) attached (%d KB)", len(encoded),
+                             sum(len(s) for s in encoded) // 1024)
             try:
                 await self._ws.send(json.dumps(payload, ensure_ascii=False))
                 forwarded = True
@@ -851,7 +948,9 @@ class Collector:
                     self._recent_forwarded = self._recent_forwarded[-200:]
                 if payload["at"]:
                     self._quote_texts.append(m["text"])
-                log.info("inbound -> bridge: [%s] %s (at=%s)", payload["sender"], m["text"][:50], payload["at"])
+                log.info("inbound -> bridge: [%s] %s (at=%s, images=%d)",
+                         payload["sender"], m["text"][:50], payload["at"],
+                         len(payload.get("images") or []))
             except Exception as e:
                 self._fp_inflight.pop(fp, None)
                 self._fp_recent.pop(fp, None)

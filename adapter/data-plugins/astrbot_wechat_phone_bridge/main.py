@@ -23,7 +23,7 @@ import time
 import uuid
 
 from astrbot.api.event import AstrMessageEvent, MessageChain
-from astrbot.api.message_components import Plain
+from astrbot.api.message_components import Image, Plain
 from astrbot.api.star import Star
 from astrbot.core.platform.astr_message_event import MessageSesion
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember, MessageType
@@ -256,7 +256,12 @@ class WechatPhoneBridgePlatform(Platform):
             text = str(frame.get("text") or "").strip()
             kind = str(frame.get("kind") or ("group" if group else "user"))
             chat_name = group or sender
-            if not text:
+            # pictures the collector cropped off the screen (base64 JPEG)
+            raw_images = frame.get("images") or []
+            if not isinstance(raw_images, list):
+                raw_images = []
+            images = [b for b in raw_images if isinstance(b, str) and b][:3]
+            if not text and not images:
                 return
             if not self.auto_accept and norm_title(chat_name) not in self.allowed:
                 return
@@ -265,8 +270,13 @@ class WechatPhoneBridgePlatform(Platform):
             abm.type = MessageType.GROUP_MESSAGE if kind == "group" else MessageType.FRIEND_MESSAGE
             abm.session_id = f"{kind}:{chat_name}"
             abm.sender = MessageMember(user_id=f"{chat_name}|{sender or 'unknown'}", nickname=sender or chat_name or "未知")
-            abm.message_str = text
-            abm.message = [Plain(text)]
+            abm.message_str = text or "[图片]"
+            abm.message = [Plain(text)] if text else []
+            for b64 in images:
+                try:
+                    abm.message.append(Image.fromBase64(b64))
+                except Exception as e:
+                    logger.warning("[wxb] image attach failed: %s", e)
             wake = bool(frame.get("at"))
             if not wake and abm.type == MessageType.GROUP_MESSAGE and self.wake_keywords:
                 low = text.lower()
