@@ -62,9 +62,16 @@ class WechatPhoneBridgePlugin(Star):
 
     def __init__(self, context) -> None:  # noqa: D401
         super().__init__(context)
+        # The platform adapter never receives a Star context from AstrBot, but the
+        # history trim needs the conversation manager, so keep a module-level handle.
+        global _PLUGIN_CONTEXT
+        _PLUGIN_CONTEXT = context
 
 
 _TITLE_COUNT = re.compile(r"[（(]\d+[)）]\s*$")
+
+# set by the Star above; the platform adapter is built by AstrBot without a context
+_PLUGIN_CONTEXT = None
 
 
 def norm_title(name) -> str:
@@ -72,6 +79,33 @@ def norm_title(name) -> str:
     count "(12)" removed. WeChat rewrites that count whenever someone joins/leaves, so an
     exact string match against allowed_chats would silently kill the whole whitelist."""
     return _TITLE_COUNT.sub("", str(name or "").replace(" ", ""))
+
+
+def prune_image_parts(history: list, keep: int, placeholder: str = "[图片已省略]") -> int:
+    """Replace all but the newest `keep` image parts in a stored history, in place.
+
+    A conversation row keeps each picture as an inline base64 part ("image_url"),
+    and AstrBot rebuilds the request from that row, so an old picture is resent on
+    every later turn. Turning the surplus into a one-line text placeholder keeps the
+    dialogue readable (the model still knows a picture was there) at ~4 tokens
+    instead of ~350 plus ~75 KB.
+
+    Returns how many parts were replaced.
+    """
+    if keep < 0:
+        keep = 0
+    spots: list[tuple[int, int]] = []
+    for i, msg in enumerate(history):
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for j, part in enumerate(content):
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                spots.append((i, j))
+    surplus = spots[:-keep] if keep else spots
+    for i, j in reversed(surplus):
+        history[i]["content"][j] = {"type": "text", "text": placeholder}
+    return len(surplus)
 
 
 def parse_listish(value) -> list:
@@ -121,6 +155,12 @@ class WechatPhoneBridgePlatform(Platform):
         raw_kw = pc.get("wake_keywords") or "哦小鲸,deepseek,鲸鲸,小鲸,大鲸"
         parts = parse_listish(raw_kw)
         self.wake_keywords = [k.strip().lower() for k in parts if k.strip()]
+        # how many pictures may stay inside one stored conversation (each one is
+        # inline base64: ~75 KB on disk and ~350 tokens resent on every later turn)
+        try:
+            self.max_history_images = max(0, int(pc.get("max_history_images", 5)))
+        except (TypeError, ValueError):
+            self.max_history_images = 5
         self._clients: set = set()
         self._outbox: list = []  # (ts, payload) while no collector is attached
         # durable msg_id dedup: survives AstrBot restarts so the same message
@@ -229,6 +269,40 @@ class WechatPhoneBridgePlatform(Platform):
             platform=self,
         )
 
+    # ---- conversation hygiene ---------------------------------------------
+    async def _trim_history_images(self, umo: str, keep: int | None = None) -> int:
+        """Drop old picture parts from the stored conversation for this session.
+
+        AstrBot keeps every image inline in the conversation row and rebuilds the
+        request from that row, so an old picture is resent (and re-billed) on every
+        later turn until the window drops it. `keep` is the number that may survive;
+        the caller passes one less than the desired total because the picture of the
+        current turn is appended by AstrBot right after this runs.
+        """
+        keep = self.max_history_images if keep is None else max(0, keep)
+        mgr = getattr(_PLUGIN_CONTEXT, "conversation_manager", None)
+        if mgr is None:
+            logger.warning("[wxb] no conversation manager yet, cannot trim history images")
+            return 0
+        cid = await mgr.get_curr_conversation_id(umo)
+        if not cid:
+            return 0
+        conv = await mgr.get_conversation(umo, cid)
+        history = list(getattr(conv, "history", None) or [])
+        if not history:
+            return 0
+        have = sum(1 for m in history if isinstance(m.get("content"), list)
+                   for p in m["content"]
+                   if isinstance(p, dict) and p.get("type") == "image_url")
+        logger.info("[wxb] history holds %d picture(s), keeping %d", have, keep)
+        if have <= keep:
+            return 0
+        dropped = prune_image_parts(history, keep)
+        if dropped:
+            await mgr.update_conversation(umo, cid, history=history)
+            logger.info("[wxb] trimmed %d old image(s) from history, keeping %d", dropped, keep)
+        return dropped
+
     # ---- inbound ---------------------------------------------------------
     async def _on_frame(self, raw) -> None:
         try:
@@ -293,7 +367,18 @@ class WechatPhoneBridgePlatform(Platform):
             abm.message_id = mid
             abm.timestamp = int(frame.get("ts") or now)
             abm.raw_message = frame
-            self.commit_event(self.create_event(abm))
+            ev = self.create_event(abm)
+            if images:
+                # AstrBot stores image parts inline (base64) inside the conversation
+                # row and resends them on every later turn. Keep only the newest few:
+                # the picture a group is still talking about is the last one or two,
+                # and each leftover costs ~350 tokens per turn plus ~75 KB of DB.
+                try:
+                    await self._trim_history_images(
+                        ev.unified_msg_origin, keep=max(0, self.max_history_images - 1))
+                except Exception as e:
+                    logger.warning("[wxb] history image trim failed: %s", e)
+            self.commit_event(ev)
         elif t == "ack":
             logger.debug("[wxb] ack %s ok=%s err=%s", frame.get("msg_id"), frame.get("ok"), frame.get("err"))
 
