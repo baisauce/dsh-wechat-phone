@@ -385,6 +385,21 @@ class Collector:
             return True
         return x == y or x in y or y in x
 
+    @staticmethod
+    def _char_edits(a: str, b: str) -> int:
+        """How many characters a reader would call "different" between two texts.
+
+        Insertions and deletions count their full span, substitutions count one - which
+        is the shape of an OCR slip (衢 read as 戳), the thing this is used to absorb.
+        """
+        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+        cost = 0
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                continue
+            cost += max(i2 - i1, j2 - j1)
+        return cost
+
     def _recent_dup(self, text: str, sender: str | None = None,
                     window_s: float = 7200, min_overlap: int = 18) -> str | None:
         """Matched earlier text when `text` looks like a re-crop of what we sent.
@@ -443,6 +458,18 @@ class Collector:
                 # their 12-char overlap alone stayed under the substring threshold.
                 if any(len(ln) >= 10 and ln in prev for ln in cur_lines):
                     hit = prev
+                    continue
+            # One wrong glyph breaks every signal above: containment fails, the
+            # 18-char LCS floor is longer than the whole message, and a single
+            # substitution kills half of the 6-gram sketch. On 2026-11-30 22:32 the
+            # same 16-char bubble ("把你做成衢州菜应该是什么菜@肥鱼酱") was rescued and
+            # answered again an hour later only because the sweep read 衢 as 戳.
+            # Short texts are compared as whole strings: same length (+/-1), same
+            # sender, and at most one wrong character per dozen.
+            if (10 <= len(cur) <= 40 and abs(len(cur) - len(prev)) <= 1
+                    and self._same_sender(sender, s_prev)
+                    and self._char_edits(cur, prev) <= max(1, len(cur) // 12)):
+                hit = prev
         self._recent_forwarded = keep
         return hit
 
