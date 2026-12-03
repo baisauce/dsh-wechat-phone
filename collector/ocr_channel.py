@@ -425,6 +425,35 @@ def find_image_blocks(png_bytes: bytes, w: int, h: int,
             if b["bottom"] - b["top"] >= min_h and b["right"] - b["left"] >= min_w]
 
 
+def viewer_photo_crop(png_bytes: bytes) -> bytes | None:
+    """Crop the picture out of WeChat's full-screen image viewer, or None.
+
+    Tapping a photo bubble opens the viewer: a black canvas with the picture centred,
+    which is a completely different frame from the chat (light background, bubbles).
+    A sticker does not open anything at all, so this single test separates the two
+    kinds of "image" the group posts - no shape guessing needed.
+
+    Returns PNG bytes of the picture area when the frame really is the viewer.
+    """
+    img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    arr = np.asarray(img).astype(np.int16)
+    lum = arr.mean(axis=2)
+    if float((lum < 18).mean()) < 0.25:
+        return None                       # not a viewer frame: light background
+    bright = lum > 14
+    rows = np.where(bright.mean(axis=1) > 0.30)[0]
+    cols = np.where(bright.mean(axis=0) > 0.30)[0]
+    if len(rows) < 2 or len(cols) < 2:
+        return None
+    top, bottom = int(rows[0]), int(rows[-1])
+    left, right = int(cols[0]), int(cols[-1])
+    if bottom - top < 200 or right - left < 200:
+        return None                       # too small for a photo: leave it to the bubble crop
+    buf = io.BytesIO()
+    img.crop((left, top, right, bottom)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def chat_input_point(w: int, h: int) -> tuple[int, int]:
     """Center of the WeChat input bar. NEVER the far-left column (voice/keyboard
     toggle icon lives there; tapping it switches WeChat into hold-to-talk mode)."""

@@ -507,11 +507,56 @@ class Collector:
         self._last_png = png
         self._last_png_ts = time.time()
 
+    def _open_image_sync(self, block: dict) -> str | None:
+        """Tap a picture open, screenshot the viewer, come back; None for stickers.
+
+        A sticker does not leave the chat, a photo opens WeChat's viewer - the caller
+        uses that to decide, so a sticker keeps the cheap bubble crop while a real
+        picture is captured at up to screen width from the viewer's (better) cached
+        copy instead of the ~450 px chat thumbnail.
+        """
+        x = (block["left"] + block["right"]) // 2
+        y = (block["top"] + block["bottom"]) // 2
+        self.adb.tap(x, y)
+        time.sleep(1.3)
+        shot = self.adb.screencap()
+        photo = oc.viewer_photo_crop(shot)
+        if photo is None:
+            return None                   # sticker / nothing opened: keep the bubble crop
+        # hide the viewer chrome (a tap toggles it) so the picture is unobstructed
+        self.adb.tap(self._w // 2, self._h // 2)
+        time.sleep(0.5)
+        again = oc.viewer_photo_crop(self.adb.screencap())
+        if again is not None:
+            photo = again
+        self.adb.keyevent(4)              # back to the chat
+        time.sleep(1.0)
+        if norm_title(oc.top_title(oc.ocr_png(self.adb.screencap()), self._w)) != self.home:
+            log.info("after closing the picture viewer, returning to the chat")
+            self._goto_home_sync()
+        try:
+            from PIL import Image
+            img = Image.open(io.BytesIO(photo)).convert("RGB")
+            if img.width > 1024:
+                img = img.resize((1024, max(1, int(img.height * 1024 / img.width))))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            encoded = base64.b64encode(buf.getvalue()).decode()
+            log.info("picture opened full-screen: %dx%d -> %d KB", img.width, img.height,
+                     len(buf.getvalue()) // 1024)
+            return encoded
+        except Exception as e:
+            log.warning("viewer crop encode failed: %s", e)
+            return None
+
     def _encode_images(self, blocks: list[dict], png: bytes, limit: int = 2) -> list[str]:
         """Crop the picture bubbles and return base64 JPEGs, small enough for the bridge.
 
-        Screens are 1200px wide; a PNG crop is ~0.5 MB and the websocket frame cap is
-        2 MB, so encode as JPEG at 720px max edge (~40-60 KB each, still legible).
+        The ceiling is set by what the CHAT BUBBLE actually renders, not by taste: a
+        measured bubble on this phone is 800-930 px wide, so 1024 keeps every native
+        pixel (no downscale, and never an upscale of a smaller sticker). JPEG q85 is
+        the point where text baked into a picture survives re-encoding; going wider
+        than the bubble only interpolates what WeChat already threw away.
         """
         out: list[str] = []
         for b in blocks[:limit]:
@@ -520,11 +565,11 @@ class Collector:
                 img = Image.open(io.BytesIO(png)).convert("RGB")
                 crop = img.crop((max(0, b["left"] - 2), max(0, b["top"] - 2),
                                  min(img.width, b["right"] + 2), min(img.height, b["bottom"] + 2)))
-                if crop.width > 720:
-                    ratio = 720.0 / crop.width
-                    crop = crop.resize((720, max(1, int(crop.height * ratio))))
+                if crop.width > 1024:
+                    ratio = 1024.0 / crop.width
+                    crop = crop.resize((1024, max(1, int(crop.height * ratio))))
                 buf = io.BytesIO()
-                crop.save(buf, format="JPEG", quality=80, optimize=True)
+                crop.save(buf, format="JPEG", quality=85, optimize=True)
                 out.append(base64.b64encode(buf.getvalue()).decode())
             except Exception as e:
                 log.warning("image encode failed: %s", e)
@@ -1014,7 +1059,18 @@ class Collector:
             # them to AstrBot as Image components, so the model can actually look
             imgs = m.get("images") or []
             if imgs:
-                encoded = self._encode_images([i["box"] for i in imgs], imgs[0]["png"])
+                encoded: list[str] = []
+                for idx, item in enumerate(imgs):
+                    shot = None
+                    # Only the first picture gets the full-screen treatment: that round
+                    # trip leaves and re-enters the chat, so any older coordinates are
+                    # stale for the next tap. Extra pictures keep the bubble crop.
+                    if idx == 0 and self.cfg.get("image_open_view", True):
+                        shot = self._open_image_sync(item["box"])
+                    if shot:
+                        encoded.append(shot)
+                    else:
+                        encoded.extend(self._encode_images([item["box"]], item["png"]))
                 if encoded:
                     payload["images"] = encoded
                     log.info("  + %d picture(s) attached (%d KB)", len(encoded),
