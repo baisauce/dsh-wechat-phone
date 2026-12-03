@@ -108,8 +108,22 @@ def sketch_overlap(a: tuple, b: tuple) -> float:
     return len(sa & sb) / min(len(sa), len(sb))
 
 
+_TITLE_LOOKALIKE = str.maketrans({
+    "×": "x", "✕": "x", "✖": "x", "⨯": "x", "ⅹ": "x", "Ｘ": "x", "ｘ": "x",
+})
+
+
 def norm_title(t: str) -> str:
-    return _TITLE_NORM.sub("", t.replace(" ", ""))
+    """Chat title as we compare it: no spaces, no trailing member count, no case,
+    and OCR lookalikes folded to their ASCII twin.
+
+    WeChat titles are matched against `home_chat` on every cycle, so a single
+    misread character makes the collector blind: on 2026-12-03 OCR read the group
+    name "我不能再xx群" as "我不能再×x群" (multiplication sign) and the list lookup
+    failed 888 times over 7.5 hours - the bot simply never found its own chat.
+    """
+    s = str(t or "").replace(" ", "").translate(_TITLE_LOOKALIKE).lower()
+    return _TITLE_NORM.sub("", s)
 
 
 _SENT_END = "。！？!?～~…"
@@ -519,6 +533,7 @@ class Collector:
     def _goto_home_sync(self) -> bool:
         """Return to the home chat WITHOUT ever BACKing out of WeChat:
         on the list page tap the row directly; only BACK from other chat pages."""
+        scrolled = 0
         for _ in range(5):
             ok, lines = self._in_home_sync()
             if ok:
@@ -533,6 +548,22 @@ class Collector:
             row = next((r for r in oc.list_rows(lines, self._w, self._h)
                         if norm_title(r["title"]) == self.home), None)
             if row is None:
+                # Two very different reasons the row is missing, and the old code gave
+                # up on both: the phone sat on another tab (通讯录/发现/我) - 2026-12-03
+                # 01:18-08:57 logged "home row not visible" 888 times and the bot was
+                # blind for 7.5 hours - or the list was scrolled past the row.
+                if not title or oc.is_non_chat_page(title):
+                    log.info("not on the chat list (%r), tapping the 微信 tab", title)
+                    self.adb.tap(int(self._w * 0.125), int(self._h * 0.975))
+                    time.sleep(1.2)
+                    continue
+                if scrolled < 3:
+                    scrolled += 1
+                    log.info("home row not visible, scrolling the list down (%d/3)", scrolled)
+                    self.adb.swipe(self._w // 2, int(self._h * 0.72),
+                                   self._w // 2, int(self._h * 0.35), 400)
+                    time.sleep(0.8)
+                    continue
                 log.info("home row not visible on list page")
                 return False
             self.adb.tap(self._w // 2, int(row["y"]))
@@ -850,10 +881,33 @@ class Collector:
                 solid = [m for m in b_others if len(norm_text(m["text"])) >= 8]
                 anchor = (solid or b_others)[-1]
                 self._cursor = norm_text(anchor["text"])
+                # A mention can land exactly while the anchor was lost - the phone is
+                # being used, the viewport bounces to the chat list and comes back with
+                # no cursor. Marking the whole bottom screen as seen swallowed such a
+                # message: on 2026-12-03 09:03 the bubble "肥鱼酱还愣着干啥快祝..."
+                # became the new anchor and was never answered. Rescue the newest
+                # trigger messages before swallowing the rest of the screen.
+                rescue: list[tuple[dict, str, str]] = []
+                live_limit = float(self.cfg.get("live_max_age_s", 7200))
+                for m in b_others[-3:]:
+                    if not self._should_forward(m["text"]):
+                        continue
+                    if not self._age_ok(m, live_limit):
+                        continue
+                    k2, fp2 = msg_key(self.home, m), msg_fp(self.home, m)
+                    if k2 in self._seen or fp2 in self._fp_answered:
+                        continue
+                    if self._recent_dup(m["text"], m.get("sender")) is not None:
+                        continue
+                    rescue.append((m, k2, fp2))
                 for m in b_msgs:
                     self._seen[msg_key(self.home, m)] = time.time()
                 log.info("cursor re-anchored to newest: %r", self._cursor[:20])
                 self._save_state()
+                if rescue:
+                    log.info("re-anchor rescued %d trigger message(s) before marking the screen seen",
+                             len(rescue))
+                    return await self._forward_hits(rescue, gate=True)
                 return False
         fresh = others[idx + 1:] if idx >= 0 else others
         forwarded = False
