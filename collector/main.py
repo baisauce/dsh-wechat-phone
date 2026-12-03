@@ -1368,19 +1368,35 @@ class Collector:
         y = int(float(msg.get("y") or 0))
         if y <= 0:
             return False
-        self.adb.swipe(x, y, x, y, 800)
-        time.sleep(1.0)
-        menu = oc.ocr_png(self.adb.screencap())
-        for item in menu:
-            if item.text.strip().lower() in ("引用", "quote", "回复", "reply"):
+        self.adb.long_press(x, y, 900)
+        time.sleep(1.2)
+        if self._tap_quote_menu_sync():
+            log.info("quoting target: %s", str(msg.get("text"))[:30])
+            return True
+        log.info("quote menu item not found, dismissing")
+        self._dismiss_menu_sync()
+        return False
+
+    def _tap_quote_menu_sync(self) -> bool:
+        """Tap 引用 in the long-press menu if it is on screen."""
+        for item in oc.ocr_png(self.adb.screencap()):
+            label = re.sub(r"\s+", "", item.text or "").lower()
+            if label in ("引用", "quote", "回复", "reply"):
                 self.adb.tap(int(item.cx), int(item.cy))
                 time.sleep(0.9)
-                log.info("quoting target: %s", str(msg.get("text"))[:30])
                 return True
-        log.info("quote menu item not found, dismissing")
-        self.adb.keyevent(4)
-        time.sleep(0.5)
         return False
+
+    def _dismiss_menu_sync(self) -> None:
+        """Close a context menu WITHOUT leaving the chat.
+
+        The old code sent BACK here. When the menu had not actually opened, BACK
+        navigated out of the conversation to the chat list, so the retry then found
+        nothing on screen and the reply lost its quote (2026-12-03 09:22).
+        Tapping the title bar is a no-op inside a menu and harmless in a chat.
+        """
+        self.adb.tap(self._w // 2, int(self._h * 0.09))
+        time.sleep(0.5)
 
     def _quote_bubble_sync(self, target_text: str) -> bool:
         """Long-press the visible bubble matching target_text, tap 引用.
@@ -1400,18 +1416,13 @@ class Collector:
             log.info("quote target %r not matchable on screen, plain reply", target_text[:20])
             return False
         l = pool[0] if exact else pool[-1]
-        self.adb.swipe(int(l.cx), int(l.cy), int(l.cx), int(l.cy), 800)
-        time.sleep(1.0)
-        menu = oc.ocr_png(self.adb.screencap())
-        for item in menu:
-            if item.text.strip().lower() in ("引用", "quote", "回复", "reply"):
-                self.adb.tap(int(item.cx), int(item.cy))
-                time.sleep(0.9)
-                log.info("quoting target: %s", target_text[:30])
-                return True
+        self.adb.long_press(int(l.cx), int(l.cy), 900)
+        time.sleep(1.2)
+        if self._tap_quote_menu_sync():
+            log.info("quoting target: %s", target_text[:30])
+            return True
         log.info("quote menu item not found, dismissing")
-        self.adb.keyevent(4)
-        time.sleep(0.5)
+        self._dismiss_menu_sync()
         return False
 
     def _maybe_quote_sync(self, reply_to: str | None) -> bool:

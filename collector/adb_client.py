@@ -69,6 +69,26 @@ class Adb:
     def shell(self, cmd: str, timeout: float | None = None) -> str:
         return self._run(["shell", cmd], timeout=timeout)
 
+    def long_press(self, x: int, y: int, ms: int = 900) -> bool:
+        """Press and hold at a point; True when the ROM actually understood it.
+
+        `input swipe x y x y 800` looks like the obvious way to do this and is what
+        the quote path used until 2026-12-03 - on this HONOR ROM it is treated as a
+        fling, so the context menu never opened and EVERY quote attempt fell back to
+        a plain reply ("quote menu item not found", 49 failures in the log).
+        Explicit motionevent DOWN/UP is honoured; the swipe stays as a fallback for
+        older `input` binaries that do not know the subcommand.
+        """
+        x, y = int(x), int(y)
+        try:
+            self.shell(f"input motionevent DOWN {x} {y}", timeout=10)
+            time.sleep(max(0.4, ms / 1000.0))
+            self.shell(f"input motionevent UP {x} {y}", timeout=10)
+            return True
+        except AdbError:
+            self.swipe(x, y, x, y, ms)
+            return False
+
     def version_ok(self) -> bool:
         try:
             return "version" in self._run(["get-state"], timeout=8) or True
