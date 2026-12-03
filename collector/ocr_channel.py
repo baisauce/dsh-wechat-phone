@@ -352,7 +352,7 @@ def extract_chat_messages(lines: list[Line], w: int, h: int,
 def find_image_blocks(png_bytes: bytes, w: int, h: int,
                       lines: list["Line"] | None = None,
                       top_frac: float = 0.075, bottom_frac: float = 0.90,
-                      min_h: int = 60, min_w: int = 120) -> list[dict]:
+                      min_h: int = 150, min_w: int = 200) -> list[dict]:
     """Picture / sticker bubbles as {top,bottom,left,right} boxes (screen pixels).
 
     Pure OCR sees nothing inside a photo, so an image message used to be invisible;
@@ -467,10 +467,21 @@ NON_CHAT_HEADERS = {"通讯录", "联系人", "我", "discover", "发现", "设�
 
 
 def top_title(lines: list[Line], w: int) -> str:
-    """The centered title in the top bar (chat name / '微信' / section name)."""
-    for l in lines:
-        if l.cy < 215 and 0.25 * w < l.cx < 0.75 * w and len(l.text) <= 30:
-            return l.text.replace(" ", "")
+    """The centered title in the top bar (chat name / '微信' / section name).
+
+    Status-bar glyphs live at the same height as the title and some of them OCR as a
+    single letter ("i" from a notification badge), which used to win because the first
+    matching line was returned. Prefer the longest text in the title band, and only
+    fall back to the wider band when that finds nothing.
+    """
+    for lo, hi in ((95, 215), (0, 215)):
+        best = ""
+        for l in lines:
+            if lo < l.cy < hi and 0.25 * w < l.cx < 0.75 * w and len(l.text) <= 30:
+                if len(l.text.strip()) > len(best.strip()):
+                    best = l.text
+        if best.strip():
+            return best.replace(" ", "")
     return ""
 
 

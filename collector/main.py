@@ -522,6 +522,15 @@ class Collector:
         shot = self.adb.screencap()
         photo = oc.viewer_photo_crop(shot)
         if photo is None:
+            # The crop failed. If we are no longer looking at the chat, the tap DID open
+            # something (viewer with a blurred backdrop, or a context menu) - back out so
+            # the collector is never left stranded outside the conversation.
+            if norm_title(oc.top_title(oc.ocr_png(shot), self._w)) != self.home:
+                log.info("picture tap opened something else, backing out")
+                self.adb.keyevent(4)
+                time.sleep(0.9)
+                if norm_title(oc.top_title(oc.ocr_png(self.adb.screencap()), self._w)) != self.home:
+                    self._goto_home_sync()
             return None                   # sticker / nothing opened: keep the bubble crop
         # hide the viewer chrome (a tap toggles it) so the picture is unobstructed
         self.adb.tap(self._w // 2, self._h // 2)
@@ -589,18 +598,35 @@ class Collector:
                 self.adb.keyevent(4)
                 time.sleep(1.0)
                 continue
+            # First make sure WeChat is the app in front at all. The tab tap below is
+            # a coordinate on WECHAT's chrome; on the launcher the same point is the
+            # phone/dialer icon, which is how the collector spent 15:41-15:42 tapping
+            # the home screen every few seconds while the bot stayed blind.
+            focus = self.adb.current_focus() or ""
+            if focus and "com.tencent.mm" not in focus:
+                log.info("WeChat is not in front (%r), bringing it up", focus[:40])
+                self.adb.shell("monkey -p com.tencent.mm -c android.intent.category.LAUNCHER 1")
+                time.sleep(2.0)
+                continue
             # list page (or unknown screen): find and tap our row by y
-            row = next((r for r in oc.list_rows(lines, self._w, self._h)
-                        if norm_title(r["title"]) == self.home), None)
+            rows = oc.list_rows(lines, self._w, self._h)
+            row = next((r for r in rows if norm_title(r["title"]) == self.home), None)
             if row is None:
                 # Two very different reasons the row is missing, and the old code gave
                 # up on both: the phone sat on another tab (通讯录/发现/我) - 2026-12-03
                 # 01:18-08:57 logged "home row not visible" 888 times and the bot was
                 # blind for 7.5 hours - or the list was scrolled past the row.
-                if not title or oc.is_non_chat_page(title):
-                    log.info("not on the chat list (%r), tapping the 微信 tab", title)
+                if oc.is_non_chat_page(title):
+                    log.info("WeChat sits on %r, tapping the 微信 tab", title)
                     self.adb.tap(int(self._w * 0.125), int(self._h * 0.975))
                     time.sleep(1.2)
+                    continue
+                if not title and not rows:
+                    # no WeChat chrome at all (launcher, another app, a blank frame):
+                    # current_focus is empty on this ROM, so use the screen itself
+                    log.info("no WeChat chrome on screen, bringing WeChat up")
+                    self.adb.shell("monkey -p com.tencent.mm -c android.intent.category.LAUNCHER 1")
+                    time.sleep(2.0)
                     continue
                 if scrolled < 3:
                     scrolled += 1
@@ -650,10 +676,16 @@ class Collector:
         fresh = (time.time() - getattr(self, "_last_png_ts", 0)) < 8
         blocks: list[dict] = []
         if png and fresh:
-            try:
-                blocks = oc.find_image_blocks(png, self._w, self._h, lines)
-            except Exception as e:
-                log.warning("image block detect failed: %s", e)
+            # Only inside the home chat. On the conversation list the group avatar is a
+            # mosaic of photos and the unread badges are red, so the colour test finds a
+            # "picture" that is really the list row - it was attached to a message and the
+            # model answered about it (2026-12-03 15:45, "图里就一句衢州和良渚的话").
+            in_home = norm_title(oc.top_title(lines, self._w)) == self.home
+            if in_home:
+                try:
+                    blocks = oc.find_image_blocks(png, self._w, self._h, lines)
+                except Exception as e:
+                    log.warning("image block detect failed: %s", e)
         if blocks:
             lines = [l for l in lines
                      if not any(b["top"] - 4 <= l.cy <= b["bottom"] + 4 for b in blocks)]
