@@ -162,6 +162,7 @@ class WechatPhoneBridgePlatform(Platform):
         except (TypeError, ValueError):
             self.max_history_images = 5
         self._clients: set = set()
+        self._last_inbound: dict[str, tuple[str, float]] = {}  # session -> (text, ts)
         self._outbox: list = []  # (ts, payload) while no collector is attached
         # durable msg_id dedup: survives AstrBot restarts so the same message
         # (stable text-hash id from the collector) is never re-injected as new
@@ -367,6 +368,11 @@ class WechatPhoneBridgePlatform(Platform):
             abm.message_id = mid
             abm.timestamp = int(frame.get("ts") or now)
             abm.raw_message = frame
+            # The model can answer through the send_message_to_user tool, which goes
+            # platform.send_message -> send_by_session(session, chain) and carries NO
+            # reply_to. Remember what this session last said so the collector can still
+            # put a quote card on the answer (the "quote when one bubble behind" rule).
+            self._last_inbound[abm.session_id] = (text, time.time())
             ev = self.create_event(abm)
             if images:
                 # AstrBot stores image parts inline (base64) inside the conversation
@@ -394,6 +400,12 @@ class WechatPhoneBridgePlatform(Platform):
         if not body:
             return
         sid = str(session.session_id)
+        if not reply_to:
+            # tool-sent answers arrive without reply_to; fall back to what this
+            # session last asked, but only while it is still the live topic
+            last = self._last_inbound.get(sid)
+            if last and time.time() - last[1] <= 600 and last[0]:
+                reply_to = last[0]
         kind, _, target = sid.partition(":")
         payload = {
             "t": "send",

@@ -1289,6 +1289,33 @@ class Collector:
                 log.exception("reply worker")
 
     # ---- typing -------------------------------------------------------------
+    @staticmethod
+    def _quote_segments(tnorm: str) -> list[str]:
+        segs = [tnorm[:8]]
+        if len(tnorm) > 16:
+            segs.append(tnorm[8:16])
+        elif len(tnorm) > 8:
+            segs.append(tnorm[-8:])
+        return segs
+
+    def _quote_rank(self, tnorm: str, segs: list[str], mn: str) -> int:
+        """0 = exact, 1 = good enough, -1 = not this bubble.
+
+        The "good enough" tier has to absorb OCR drift: the target text comes from the
+        reading that was FORWARDED, which can differ from the reading on screen by a
+        glyph or two (再 read as 冉, 衢 as 戳). Exact and segment matching then both
+        fail and the answer goes out without a quote card - 3 of the last 4 quote
+        attempts died that way.
+        """
+        if mn == tnorm:
+            return 0
+        if len(tnorm) >= 8 and any(s and s in mn for s in segs):
+            return 1
+        if len(tnorm) >= 10 and abs(len(mn) - len(tnorm)) <= 4:
+            if self._char_edits(mn, tnorm) <= max(1, len(tnorm) // 10):
+                return 1
+        return -1
+
     def _locate_for_quote_sync(self, target_text: str):
         """Scroll up (max 3 pages) to find the message being answered.
 
@@ -1299,19 +1326,10 @@ class Collector:
             return None
         # segmented matching: merged quote-lines make target longer than any
         # single OCR line; match on head segments instead of one long prefix
-        segs = [tnorm[:8]]
-        if len(tnorm) > 16:
-            segs.append(tnorm[8:16])
-        elif len(tnorm) > 8:
-            segs.append(tnorm[-8:])
+        segs = self._quote_segments(tnorm)
 
         def rank(mn: str) -> int:
-            if mn == tnorm:
-                return 0
-            # short targets: exact only ("@鲸鲸" must not fuzzy-match longer msgs)
-            if len(tnorm) >= 8 and any(s and s in mn for s in segs):
-                return 1
-            return -1
+            return self._quote_rank(tnorm, segs, mn)
 
         pages_up = 0
         for page in range(4):
@@ -1337,23 +1355,42 @@ class Collector:
             time.sleep(0.4)
         return None
 
+    def _quote_at_sync(self, msg: dict) -> bool:
+        """Long-press an ALREADY located bubble and pick 引用.
+
+        Preferred over re-matching the text: the parser just saw this bubble, so its
+        coordinates are known, and a fresh OCR pass cannot drift away from it while a
+        busy group pushes new messages in (2026-12-03 09:07 lost the quote target that
+        way between locating it and pressing it).
+        """
+        x = int((float(msg.get("left") or self._w * 0.25)
+                 + float(msg.get("right") or self._w * 0.60)) / 2)
+        y = int(float(msg.get("y") or 0))
+        if y <= 0:
+            return False
+        self.adb.swipe(x, y, x, y, 800)
+        time.sleep(1.0)
+        menu = oc.ocr_png(self.adb.screencap())
+        for item in menu:
+            if item.text.strip().lower() in ("引用", "quote", "回复", "reply"):
+                self.adb.tap(int(item.cx), int(item.cy))
+                time.sleep(0.9)
+                log.info("quoting target: %s", str(msg.get("text"))[:30])
+                return True
+        log.info("quote menu item not found, dismissing")
+        self.adb.keyevent(4)
+        time.sleep(0.5)
+        return False
+
     def _quote_bubble_sync(self, target_text: str) -> bool:
         """Long-press the visible bubble matching target_text, tap 引用.
         WeChat auto-jumps back to the bottom with the quote card in the input."""
         tnorm = norm_text(target_text)[:20]
         lines = oc.ocr_png(self.adb.screencap())
-        segs = [tnorm[:8]]
-        if len(tnorm) > 16:
-            segs.append(tnorm[8:16])
-        elif len(tnorm) > 8:
-            segs.append(tnorm[-8:])
+        segs = self._quote_segments(tnorm)
 
         def rank(mn: str) -> int:
-            if mn == tnorm:
-                return 0
-            if len(tnorm) >= 8 and any(s and s in mn for s in segs):
-                return 1
-            return -1
+            return self._quote_rank(tnorm, segs, mn)
 
         bubbles = [l for l in lines if l.cy < self._h * 0.85]
         exact = [l for l in bubbles if rank(norm_text(l.text)) == 0]
@@ -1395,7 +1432,9 @@ class Collector:
         msgs, i, pages_up = loc
         gap = len(msgs) - 1 - i + pages_up * 6  # off-screen pages count as ~6 each
         if gap >= need:
-            if self._quote_bubble_sync(reply_to):
+            # press the bubble the parser just located; re-matching its text can
+            # drift (a new OCR pass, or the group pushing the bubble off the page)
+            if self._quote_at_sync(msgs[i]) or self._quote_bubble_sync(reply_to):
                 return True
             log.info("quote action failed, falling back to plain reply")
         else:
