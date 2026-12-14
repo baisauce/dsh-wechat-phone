@@ -60,7 +60,14 @@ _TIME_RE = re.compile(
     r"^(\d{1,2}:\d{2}|昨天\s*\d{1,2}:\d{2}|星期[一二三四五六日]\s*\d{1,2}:\d{2}"
     r"|\d{1,2}月\d{1,2}日.*|\d{4}年\d{1,2}月\d{1,2}日.*)$"
 )
-_SENDER_PREFIX_RE = re.compile(r"^([^:：]{1,24})[:：](.+)$")
+# "name: text" is how a quote card renders, but an ordinary wrapped line that
+# happens to contain a colon looks identical: a sentence like "…结论：下周一"
+# was parsed as a speaker named after its own first half, which split one bubble
+# into a fake sender plus a bare tail (2026-12-14 duplicate).
+# A nickname is short and has no sentence punctuation; keep the split to that.
+_SENDER_PREFIX_RE = re.compile(r"^([^:：，。！？、；…~～]{1,12})[:：](.+)$")
+# Input-bar chrome that OCR turns into a "message" (see the bottom-band filter).
+_TOOLBAR_RE = re.compile(r"(录转写|录音转写|AI创作|A创作|语音输入)")
 
 # WeChat paints a member's CURRENT STATUS next to their nickname in group bubbles
 # (a small status pill after the nickname). OCR returns it either as a box on the
@@ -247,6 +254,20 @@ def extract_chat_messages(lines: list[Line], w: int, h: int,
         is_label = ((l.bottom - l.top) <= 47 and l.cx < w * 0.30 and len(s) <= 20
                     and not s.startswith(("@", "＠")))
         if is_label:
+            # A SHORT LAST LINE of a wrapped bubble is geometrically identical to a
+            # name label: three chars, ~44px tall, left of 0.30w. Dropping it
+            # truncated a real message to its first line, so the model answered a
+            # half sentence ("话说一半又停住", 2026-12-13). A real label
+            # always has its bubble below it; a wrapped tail has nothing below, sits
+            # right under the previous text line and shares its left edge. Keep the
+            # test conservative - a mis-filed label would glue a nickname onto the
+            # previous message.
+            if (nxt is None and raw
+                    and 0 < l.cy - raw[-1]["y"] < 80
+                    and abs(l.left - float(raw[-1].get("left") or 0)) < 24):
+                raw[-1]["text"] += s
+                raw[-1]["y"] = l.cy
+                continue
             label = clean_sender_name(s)
             if (pending_sender is not None and last_label_y is not None
                     and abs(l.cy - last_label_y) < 15):
@@ -341,6 +362,13 @@ def extract_chat_messages(lines: list[Line], w: int, h: int,
     for m in merged:
         body = re.sub(r"^[^:：]{1,24}[:：]\s*", "", m["text"] or "")
         key = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", body)[:40]
+        # WeChat's input toolbar ("录转写 A创作") sits inside the read window on this
+        # phone (y~2391 vs body_bottom 2474). It parses as a member message with a
+        # garbage speaker, then becomes the cursor - an anchor that never matches a
+        # real bubble, so the collector settled and rescanned every cycle
+        # (2026-12-14). It is chrome, never a message: drop it in the bottom band.
+        if m["y"] > h * 0.85 and _TOOLBAR_RE.search(body or ""):
+            continue
         if m["y"] > h * 0.80 and key and key in seen_texts:
             continue
         if key:

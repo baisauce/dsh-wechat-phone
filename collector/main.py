@@ -414,6 +414,30 @@ class Collector:
             cost += max(i2 - i1, j2 - j1)
         return cost
 
+    def _read_more_than(self, prev: str, text: str, min_new: int = 6) -> bool:
+        """True when this read says substantially MORE than an earlier forwarded crop.
+
+        `prev` is the normalized text `_recent_dup` matched. A bubble that was read
+        while clipped (only its first line above the input bar) is recorded as
+        forwarded; the complete read then CONTAINS that crop, so containment and
+        n-gram overlap both scream "duplicate" and the message is never answered.
+        Only a strict prefix with real new content counts, and the earlier crop must
+        be clearly shorter - OCR noise glued onto a full read must not resurrect it.
+        """
+        cur = self._norm_full(text)
+        if not prev or len(cur) <= len(prev) or not cur.startswith(prev):
+            return False
+        # `_recent_dup` returns the FIRST match in time order, which can be an older
+        # and shorter crop. If ANY recent forward already contains this whole read,
+        # the bubble was answered in a more complete form - this is a re-read, not
+        # new content. Without this the sweep re-answered a 30-char crop of a
+        # 43-char message that had just been answered (2026-12-14 00:26).
+        now = time.time()
+        for ts, _s, p, _l, _k in self._recent_forwarded:
+            if now - ts < 7200 and len(p) >= len(cur) and cur in p:
+                return False
+        return len(cur) - len(prev) >= min_new and len(prev) <= 0.8 * len(cur)
+
     def _recent_dup(self, text: str, sender: str | None = None,
                     window_s: float = 7200, min_overlap: int = 18) -> str | None:
         """Matched earlier text when `text` looks like a re-crop of what we sent.
@@ -775,6 +799,16 @@ class Collector:
             self.adb.swipe(self._w // 2, int(self._h * 0.72),
                            self._w // 2, int(self._h * 0.32), 350)
             time.sleep(0.4)
+        # Blind swipe-back is not proof: WeChat can still sit a screen above the
+        # newest message, and a message that arrives right then is clipped by the
+        # input bar. Only its first line stayed readable, it was forwarded as a
+        # complete message, and the model answered a half sentence (2026-12-13:
+        # "@肥鱼酱小泉在群里的备注就是" arrived without "折腾怪，你结合…字写多点").
+        # Converge on the bottom here so the next live read sees whole bubbles.
+        try:
+            self._settle_bottom_sync()
+        except Exception:
+            log.debug("settle after upward scan failed", exc_info=True)
         # screens[0] = newest (bottom) page; oldest first overall
         out: list[dict] = []
         for scr in reversed(screens):
@@ -895,7 +929,11 @@ class Collector:
                 log.info("history scan: %d msgs across pages, %d from others", len(hist), len(hist_others))
                 msgs = hist
                 others = hist_others
-            self._cursor = norm_text(others[-1]["text"]) if others else ""
+            # Never erase a restored anchor just because this scan found no member
+            # messages (a parked/self-only screen would do exactly that, and an empty
+            # cursor is never locatable: settle + catch-up + sweep every cycle).
+            if others:
+                self._cursor = norm_text(others[-1]["text"])
             for m in msgs:
                 self._seen[msg_key(self.home, m)] = time.time()
             log.info("home %r baseline: %d visible, cursor=%r", self.home, len(msgs), self._cursor[:20])
@@ -909,6 +947,29 @@ class Collector:
                 self._backlog.extend(hits)
                 return True
             return False
+        # --- bottom-bubble completeness gate -------------------------------------
+        # A fresh message can enter the read window clipped by the input bar: only
+        # its first lines are visible, the rest is cut at body_bottom, and the half
+        # text goes out as a whole message - the model then answers a sentence that
+        # stopped mid-way (2026-12-13/14: an @-mention lost its last two lines), and
+        # the sweep later re-answers the longer read as a new mention.
+        # When the newest member message is a new trigger, settle to the bottom and
+        # read again; if that read says more, it is the whole bubble - use it.
+        if (others and self._should_forward(others[-1]["text"])
+                and msg_key(self.home, others[-1]) not in self._seen):
+            before = self._norm_full(others[-1]["text"])
+            msgs2 = await asyncio.to_thread(self._settle_screen_sync)
+            for m in msgs2:
+                self._note_self_from_screen(m)
+            others2 = [m for m in msgs2
+                       if not m["is_self"] and not self._is_my_text(m["text"])]
+            if others2:
+                after = self._norm_full(others2[-1]["text"])
+                if (len(after) > len(before)
+                        and (after.startswith(before[:10]) or before.startswith(after[:10]))):
+                    log.info("bottom bubble was clipped; re-read %d -> %d chars: %s",
+                             len(before), len(after), after[:30])
+                    msgs, others = msgs2, others2
         idx = self._locate_cursor(others)
         if idx < 0:
             # Not finding the anchor has two very different causes. Either the
@@ -1013,7 +1074,13 @@ class Collector:
             # window still holds messages that were already forwarded (lagging cursor
             # plus re-read crops). Hashes cannot see those variants - one question was
             # answered three times this way at 11:41 (2026-11-28).
-            if self._recent_dup(m["text"], m.get("sender")) is not None:
+            dup = self._recent_dup(m["text"], m.get("sender"))
+            # ...unless this read simply says MORE than the earlier crop. A bubble
+            # clipped by the input bar got forwarded as half a sentence; when the
+            # same bubble is read whole, every dedup signal calls it a duplicate
+            # and the message stays unanswered (2026-12-14: the resent message was
+            # skipped for 20 minutes as a "duplicate" of its own first half).
+            if dup is not None and not self._read_more_than(dup, m["text"]):
                 self._seen[k] = time.time()
                 log.info("skip live re-read of an already forwarded bubble: %s",
                          m["text"][:30])
@@ -1075,7 +1142,9 @@ class Collector:
                 continue
             if gate:
                 dup = self._recent_dup(m["text"], m.get("sender"))
-                if dup is not None:
+                # Same exception as the live path: a crop that merely said less than
+                # this read is not a duplicate, it is the rest of the sentence.
+                if dup is not None and not self._read_more_than(dup, m["text"]):
                     log.info("skip re-crop of an already forwarded bubble: %s",
                              m["text"][:30])
                     continue
