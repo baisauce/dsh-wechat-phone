@@ -582,6 +582,93 @@ class Collector:
             log.warning("viewer crop encode failed: %s", e)
             return None
 
+    def _open_merged_sync(self, card: dict) -> str | None:
+        """Open a merged-chat-history card, OCR every page of the record, come back.
+
+        The chat bubble only carries a preview ("Chat History for Group Chat" +
+        two lines + "聊天记录"). Tapping it opens WeChat's RecordDetailUI with the
+        full record, message by message (sender + time + text). We read that page
+        top to bottom (swiping until the screen stops changing), then BACK to the
+        chat. Returns a plain-text transcript to attach to the triggering message.
+        """
+        def find_now():
+            ls = oc.ocr_png(self.adb.screencap())
+            for c in oc.find_merged_cards(ls, self._w, self._h):
+                if oc.same_merged_card(c, card):
+                    return c, ls
+            return None, ls
+
+        def restore_bottom() -> None:
+            if scrolled:
+                try:
+                    self._settle_bottom_sync()
+                except Exception:
+                    log.debug("settle after merged read failed", exc_info=True)
+
+        found, lines = find_now()
+        scrolled = 0
+        while found is None and scrolled < 5:
+            # The view may have been settled to the bottom after a catch-up or the
+            # startup recovery - the card's coordinates from the earlier page are
+            # stale then. Scroll up (older) until the same preview is visible again.
+            self.adb.swipe(self._w // 2, int(self._h * 0.35),
+                           self._w // 2, int(self._h * 0.72), 400)
+            time.sleep(0.7)
+            scrolled += 1
+            found, lines = find_now()
+        if found is None:
+            log.info("merged card for this message is not on screen; skipping")
+            restore_bottom()
+            return None
+        card = found
+        x = int((card["left"] + card["right"]) // 2)
+        y = int(card.get("y") or (card["top"] + card["bottom"]) // 2)
+        self.adb.tap(x, y)
+        time.sleep(1.5)
+        focus = self.adb.current_focus() or ""
+        lines = oc.ocr_png(self.adb.screencap())
+        in_detail = "RecordDetailUI" in focus
+        if not in_detail:
+            if norm_title(oc.top_title(lines, self._w)) == self.home:
+                log.info("merged card tap did not open the detail page")
+                restore_bottom()
+                return None
+            # Some other page opened (or the title no longer matches): back out so
+            # the collector is never stranded outside the conversation.
+            log.info("merged card tap opened something else (%r), backing out", focus[:60])
+            self.adb.keyevent(4)
+            time.sleep(1.0)
+            if norm_title(oc.top_title(oc.ocr_png(self.adb.screencap()), self._w)) != self.home:
+                self._goto_home_sync()
+            restore_bottom()
+            return None
+        msgs: list[dict] = []
+        last_sig = None
+        for _page in range(10):
+            parsed = oc.parse_merged_history(lines, self._w, self._h)
+            oc.merge_merged_pages(msgs, parsed)
+            sig = "\n".join(f"{m.get('time', '')}|{m.get('name', '')}|{m.get('text', '')}"
+                            for m in parsed)
+            if sig == last_sig:
+                break
+            last_sig = sig
+            self.adb.swipe(self._w // 2, int(self._h * 0.75),
+                           self._w // 2, int(self._h * 0.35), 400)
+            time.sleep(0.8)
+            lines = oc.ocr_png(self.adb.screencap())
+        self.adb.keyevent(4)
+        time.sleep(1.0)
+        if norm_title(oc.top_title(oc.ocr_png(self.adb.screencap()), self._w)) != self.home:
+            log.info("after closing the merged history, returning to the chat")
+            self._goto_home_sync()
+        restore_bottom()
+        if not msgs:
+            log.info("merged chat history opened but OCR found no messages")
+            return None
+        log.info("merged chat history read: %d message(s), %d chars",
+                 len(msgs), sum(len(m.get("text", "")) for m in msgs))
+        return oc.format_merged_history(msgs)
+
     def _encode_images(self, blocks: list[dict], png: bytes, limit: int = 2) -> list[str]:
         """Crop the picture bubbles and return base64 JPEGs, small enough for the bridge.
 
@@ -699,6 +786,7 @@ class Collector:
         png = png if png is not None else getattr(self, "_last_png", None)
         fresh = (time.time() - getattr(self, "_last_png_ts", 0)) < 8
         blocks: list[dict] = []
+        cards: list[dict] = []
         if png and fresh:
             # Only inside the home chat. On the conversation list the group avatar is a
             # mosaic of photos and the unread badges are red, so the colour test finds a
@@ -710,9 +798,20 @@ class Collector:
                     blocks = oc.find_image_blocks(png, self._w, self._h, lines)
                 except Exception as e:
                     log.warning("image block detect failed: %s", e)
+                try:
+                    cards = oc.find_merged_cards(lines, self._w, self._h)
+                except Exception as e:
+                    log.warning("merged card detect failed: %s", e)
         if blocks:
             lines = [l for l in lines
                      if not any(b["top"] - 4 <= l.cy <= b["bottom"] + 4 for b in blocks)]
+        if cards:
+            # A merged-chat card's title/preview/footer are not ordinary messages.
+            # Keep them away from the message parser (otherwise the footer "聊天记录"
+            # becomes a sender and the preview is glued to whatever came before);
+            # the block is re-attached to the nearby message as `cards`.
+            lines = [l for l in lines
+                     if not any(c["top"] - 4 <= l.cy <= c["bottom"] + 4 for c in cards)]
         msgs = oc.extract_chat_messages(lines, self._w, self._h,
                                         bot_names=self.nicknames,
                                         last_sender=self._last_member_sender,
@@ -729,6 +828,7 @@ class Collector:
             if not m["is_self"] and sender and sender not in self.nicknames:
                 self._last_member_sender = sender
         self._attach_images(msgs, blocks, png)
+        self._attach_cards(msgs, cards)
         return msgs
 
     def _attach_images(self, msgs: list[dict], blocks: list[dict], png: bytes | None) -> None:
@@ -749,6 +849,21 @@ class Collector:
             above = [m for m in msgs if m["y"] < b["top"]]
             if above and b["top"] - above[-1]["y"] < 200:
                 above[-1].setdefault("images", []).append({"box": b, "png": png})
+
+    def _attach_cards(self, msgs: list[dict], cards: list[dict]) -> None:
+        """Hang each merged-chat-history card on the message that refers to it.
+
+        Same preference as pictures: the first message below the card (people
+        post the record, then "@bot 看这个"), else the message just above it.
+        """
+        for c in cards:
+            below = next((m for m in msgs if m["y"] > c["bottom"]), None)
+            if below is not None and below["y"] - c["bottom"] < 300:
+                below.setdefault("cards", []).append(c)
+                continue
+            above = [m for m in msgs if m["y"] < c["top"]]
+            if above and c["top"] - above[-1]["y"] < 200:
+                above[-1].setdefault("cards", []).append(c)
 
     def _screen_msgs_sync(self) -> list[dict]:
         """One screen of messages; taps the unread pill first when the view is not at bottom."""
@@ -1176,6 +1291,25 @@ class Collector:
                     payload["images"] = encoded
                     log.info("  + %d picture(s) attached (%d KB)", len(encoded),
                              sum(len(s) for s in encoded) // 1024)
+            cards = m.get("cards") or []
+            if cards:
+                merged: list[str] = []
+                for card in cards[:2]:
+                    # Off the event loop: this is a long chain of OCR screens and
+                    # swipes, and blocking it for >20s makes the bridge's websocket
+                    # keepalive time out just as the message is about to be sent
+                    # (2026-12-18 20:03:29: sent, then immediately 1011/timeout).
+                    text = await asyncio.to_thread(self._open_merged_sync, card)
+                    if text:
+                        merged.append(text)
+                if merged:
+                    # The merged transcript rides on the same message text so the
+                    # plugin needs no protocol change; msg_key/msg_fp stay based on
+                    # m["text"], and the mention line stays at the front for the
+                    # quote-target lookup.
+                    payload["text"] = (m["text"] + "\n\n" + "\n\n".join(merged)).strip()
+                    log.info("  + %d merged chat history attached (%d chars)",
+                             len(merged), sum(len(x) for x in merged))
             try:
                 await self._ws.send(json.dumps(payload, ensure_ascii=False))
                 forwarded = True

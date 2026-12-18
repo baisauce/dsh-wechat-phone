@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import re
 import time
+import difflib
 from dataclasses import dataclass
 
 import numpy as np
@@ -251,7 +252,12 @@ def extract_chat_messages(lines: list[Line], w: int, h: int,
         # dropped 46px labels (two/three-character nicknames) and the old 95px gap
         # dropped a label 96px above its bubble, both of which silently demoted the
         # speaker to "群友".
-        is_label = ((l.bottom - l.top) <= 47 and l.cx < w * 0.30 and len(s) <= 20
+        # Name-label boxes are 42-52 px tall on this phone (the same nickname is
+        # measured 46 one read and 50 the next), while message lines are 48-64.
+        # 47 dropped the 50 px labels: an @-mention was filed under the card
+        # footer "聊天记录" instead of the real member (2026-12-18). 52 covers the measured
+        # labels; the short-tail guard above still keeps wrapped text lines out.
+        is_label = ((l.bottom - l.top) <= 52 and l.cx < w * 0.30 and len(s) <= 20
                     and not s.startswith(("@", "＠")))
         if is_label:
             # A SHORT LAST LINE of a wrapped bubble is geometrically identical to a
@@ -563,3 +569,148 @@ def list_rows(lines: list[Line], w: int, h: int) -> list[dict]:
                     break
             rows.append({"title": title, "preview": preview, "time": when, "y": l.cy, "badge": badge})
     return rows
+
+
+# ---- merged / forwarded chat-history cards ---------------------------------
+# A merged card in the chat is only a preview: title + a couple of preview lines
+# + footer "聊天记录". The full record lives in a separate page (WeChat's
+# RecordDetailUI) that opens when the card is tapped. The helpers below turn
+# OCR lines into (a) the card's bounding box on the chat screen and (b) the
+# messages on its detail page.
+_MERGED_TITLE_RE = re.compile(r"^(?:chat\s*history.*|.+的聊天记录|合并转发的聊天记录)$", re.I)
+_MERGED_FOOTER_NORMS = {"聊天记录", "chathistory"}
+_DETAIL_TIME_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+_DETAIL_DATE_RE = re.compile(r"^\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日$")
+
+
+def _squash_text(s: str) -> str:
+    return re.sub(r"\s+", "", (s or "")).lower()
+
+
+def find_merged_cards(lines: list[Line], w: int, h: int) -> list[dict]:
+    """Chat-history cards visible in the conversation (chat screen only).
+
+    Returns blocks {title, top, bottom, left, right, y}. `y` is the middle of the
+    title..footer span - a point inside the card, used for tapping it open.
+    `top/bottom` cover every OCR line of the card so the caller can keep its
+    preview lines out of the normal message parser.
+    """
+    body = [l for l in lines if l.cy > 200]
+    out: list[dict] = []
+    for i, l in enumerate(body):
+        if not _MERGED_TITLE_RE.match(_squash_text(l.text)):
+            continue
+        footer = None
+        for m in body[i + 1:]:
+            if m.cy - l.cy > 700:
+                break
+            if _squash_text(m.text) in _MERGED_FOOTER_NORMS and m.cy - l.cy > 60:
+                footer = m
+                break
+        if footer is None:
+            continue
+        block_lines = [x for x in body if l.top - 8 <= x.cy <= footer.bottom + 8]
+        if len(block_lines) < 2:
+            continue
+        out.append({
+            "title": l.text.strip(),
+            # What the card previews - used to recognise the same card again after
+            # the view has scrolled (the block's screen coordinates go stale).
+            "preview": " ".join(x.text.strip() for x in block_lines
+                                if x is not l and x is not footer),
+            "top": min(x.top for x in block_lines) - 4,
+            "bottom": max(x.bottom for x in block_lines) + 4,
+            "left": min(x.left for x in block_lines),
+            "right": max(x.right for x in block_lines),
+            "y": int((l.cy + footer.cy) / 2),
+        })
+    # Drop blocks nested inside another (e.g. a preview line that itself reads
+    # like a title): the outer card is the one to tap.
+    out.sort(key=lambda b: b["top"])
+    kept: list[dict] = []
+    for b in out:
+        if kept and b["top"] < kept[-1]["bottom"]:
+            continue
+        kept.append(b)
+    return kept
+
+
+def same_merged_card(a: dict, b: dict) -> bool:
+    """True when two find_merged_cards() blocks describe the same card.
+
+    OCR is never byte-stable, so compare the visible preview text rather than
+    the bounding box (which changes with scroll)."""
+    pa, pb = _squash_text(a.get("preview") or ""), _squash_text(b.get("preview") or "")
+    if not pa or not pb:
+        return False
+    if pa == pb or pa in pb or pb in pa:
+        return True
+    sm = difflib.SequenceMatcher(None, pa, pb, autojunk=False)
+    return sm.find_longest_match(0, len(pa), 0, len(pb)).size >= 8
+
+
+def parse_merged_history(lines: list[Line], w: int, h: int) -> list[dict]:
+    """Messages on a merged-history detail page: [{name, time, date, text}].
+
+    Layout (MagicOS 1200x2664, WeChat 8.0.81): a centered header title, an
+    optional date separator, then for each message a right-aligned time on the
+    same row as the sender name on the left, followed by the message text lines.
+    """
+    header = None
+    for l in lines:
+        if 120 < l.cy < 320 and _MERGED_TITLE_RE.match(_squash_text(l.text)):
+            header = l
+            break
+    start = (header.bottom + 4) if header is not None else h * 0.085
+    body = sorted((l for l in lines if start < l.cy < h - 20), key=lambda l: l.cy)
+    msgs: list[dict] = []
+    cur = None
+    date = ""
+    skip: set[int] = set()
+    for i, l in enumerate(body):
+        if i in skip:
+            continue
+        s = l.text.strip()
+        if not s:
+            continue
+        if _DETAIL_DATE_RE.match(s):
+            date = s.replace(" ", "")
+            cur = None
+            continue
+        if l.cx > w * 0.72 and _DETAIL_TIME_RE.match(s):
+            name = ""
+            for j, m in enumerate(body):
+                if j != i and abs(m.cy - l.cy) <= 32 and m.cx < w * 0.55:
+                    name = m.text.strip()
+                    skip.add(j)
+                    break
+            cur = {"name": name, "time": s, "date": date, "text": ""}
+            msgs.append(cur)
+            continue
+        if cur is None:
+            continue
+        cur["text"] += s
+    return msgs
+
+
+def merge_merged_pages(acc: list[dict], page: list[dict]) -> None:
+    """Append a page's parsed messages; same (time,name) across pages = one
+    message seen twice while scrolling (keep the longer, more complete read)."""
+    for pm in page:
+        if not pm.get("text") and not pm.get("name"):
+            continue
+        found = next((am for am in acc
+                      if am.get("time") == pm.get("time") and am.get("name") == pm.get("name")), None)
+        if found is None:
+            acc.append(dict(pm))
+        elif len(pm.get("text", "")) > len(found.get("text", "")):
+            found.update(pm)
+
+
+def format_merged_history(msgs: list[dict]) -> str:
+    """Plain-text transcript attached to the triggering message."""
+    out = [f"[合并转发的聊天记录，共 {len(msgs)} 条]"]
+    for m in msgs:
+        when = ((m.get("date") or "") + " " + (m.get("time") or "")).strip()
+        out.append(f"{m.get('name') or '?'} {when}：{m.get('text', '')}")
+    return "\n".join(out)
