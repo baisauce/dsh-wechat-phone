@@ -157,6 +157,13 @@ class Collector:
         self.home = norm_title(cfg.get("home_chat", "示例家庭群"))
         self.nicknames = [str(x) for x in cfg.get("bot_nicknames", ["小鲸"])]
         self.wake_kw = [str(x).lower() for x in cfg.get("wake_keywords", [])]
+        # Forward non-trigger group chatter too. The bridge marks it at=False so it
+        # never wakes the agent; LivingMemory's passive group capture stores it for
+        # summaries and per-member profiles.
+        self.capture_all = bool(cfg.get("capture_all_group_messages", False))
+        if self.capture_all:
+            log.info("capture_all_group_messages enabled: non-trigger group "
+                     "messages will be forwarded with at=false")
         self.poll = float(cfg.get("list_poll_s", 5.0))
         self.gate = Gate(cfg, os.path.join(ROOT, "PAUSE"))
         bridge = cfg["bridge_ws"]
@@ -1165,6 +1172,7 @@ class Collector:
         fresh = others[idx + 1:] if idx >= 0 else others
         forwarded = False
         hits = []
+        captures: list[tuple[dict, str, str]] = []
         now = time.time()
         live_limit = float(self.cfg.get("live_max_age_s", 7200))
         for j, m in enumerate(fresh):
@@ -1209,8 +1217,14 @@ class Collector:
                     continue
             self._seen[k] = time.time()
             if not self._should_forward(m["text"]):
+                if self.capture_all:
+                    captures.append((m, k, fp))
                 continue  # cursor advances silently for non-trigger chatter
             hits.append((m, k, fp))
+        # Passive capture goes out before the trigger hits so the next summary window
+        # already contains the surrounding chatter, and it does not count as a wake.
+        if captures:
+            await self._forward_capture_hits(captures)
         # spread @-mentions beyond the bridge's debounce window (2s + adaptive)
         # so EACH gets its own answer with its own quote card, right sender
         forwarded = await self._forward_hits(hits, gate=False)
@@ -1226,6 +1240,40 @@ class Collector:
                 self._cursor = norm_text(cand["text"])
         self._save_state()
         return forwarded
+
+    async def _forward_capture_hits(
+        self, hits: list[tuple[dict, str, str]]
+    ) -> int:
+        """Push non-trigger group messages to the bridge for passive memory capture.
+
+        These frames carry ``at=False`` and are deliberately NOT added to the
+        trigger dedup bookkeeping (``_recent_forwarded`` / ``_fp_inflight`` /
+        ``_quote_texts``). They are not replies waiting for an answer, do not
+        wake AstrBot, and do not use the 6-second trigger spread.
+        """
+        if self._ws is None or not hits:
+            return 0
+        sent = 0
+        for m, k, fp in hits:
+            payload = {
+                "t": "inbound",
+                "kind": "group",
+                "group": self.home,
+                "sender": m.get("sender") or "群友",
+                "text": m["text"],
+                "at": False,
+                "msg_id": f"cap:{k}",
+                "ts": int(time.time()),
+            }
+            try:
+                await self._ws.send(json.dumps(payload, ensure_ascii=False))
+                sent += 1
+                log.info("capture -> bridge: [%s] %s",
+                         payload["sender"], m["text"][:50])
+            except Exception as e:
+                log.warning("capture ws send failed: %s", e)
+                break
+        return sent
 
     async def _forward_hits(self, hits: list[tuple[dict, str, str]],
                             batch: int | None = None, gate: bool = True) -> bool:

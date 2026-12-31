@@ -170,6 +170,7 @@ class WechatPhoneBridgePlatform(Platform):
         st = self._load_seen()
         self._seen: dict[str, float] = st["seen"]
         self._answered: dict[str, float] = st["answered"]
+        self._sender_aliases = self._load_sender_aliases()
 
     def _load_seen(self) -> dict:
         try:
@@ -195,6 +196,33 @@ class WechatPhoneBridgePlatform(Platform):
             os.replace(self._seen_file + ".tmp", self._seen_file)
         except Exception:
             pass
+
+    def _load_sender_aliases(self) -> dict:
+        """Load optional group-member nickname aliases (raw OCR name -> canonical)."""
+        path = os.path.join(os.getcwd(), "data", "wxb_sender_aliases.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return {}
+            aliases = {
+                str(k).strip(): str(v).strip()
+                for k, v in raw.items()
+                if str(k).strip() and str(v).strip()
+            }
+            if aliases:
+                logger.info("[wxb] loaded %d sender alias(es)", len(aliases))
+            return aliases
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            logger.warning("[wxb] sender alias file invalid, ignored: %s", e)
+            return {}
+
+    def _canonical_sender(self, name: str, *, is_group: bool) -> str:
+        if not is_group:
+            return name
+        return self._sender_aliases.get(name, name)
 
     # ---- lifecycle -------------------------------------------------------
     def run(self):
@@ -344,7 +372,8 @@ class WechatPhoneBridgePlatform(Platform):
             abm.self_id = self.meta().id
             abm.type = MessageType.GROUP_MESSAGE if kind == "group" else MessageType.FRIEND_MESSAGE
             abm.session_id = f"{kind}:{chat_name}"
-            abm.sender = MessageMember(user_id=f"{chat_name}|{sender or 'unknown'}", nickname=sender or chat_name or "未知")
+            member = self._canonical_sender(sender, is_group=kind == "group")
+            abm.sender = MessageMember(user_id=f"{chat_name}|{member or 'unknown'}", nickname=member or chat_name or "未知")
             abm.message_str = text or "[图片]"
             abm.message = [Plain(text)] if text else []
             for b64 in images:

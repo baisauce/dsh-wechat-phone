@@ -19,6 +19,7 @@
     "大鲸",
     "deepseek"
   ],
+  "capture_all_group_messages": false,
   "input_method": "adbkeyboard",
   "at_spread_s": 6.0,
   "history_pages": 3,

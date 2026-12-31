@@ -153,6 +153,8 @@ AstrBot 里那颗大脑每说一句话都要调用一个模型 API。两种买�
 - **LivingMemory**：插件设置里的 `provider_settings.embedding_provider_id` **留空即可**（自动挑第 4 步那个 embedding 提供商）；想指定就填它的 id。
 - **wanna_be_human**：默认配置即生效，不用改。（嫌回复慢再看第 10 步，那两个参数就在这里。）
 
+> 🧠 **想让它记住不 @ 它的群聊？** 在 `collector\config.json` 打开 `capture_all_group_messages: true`，并给 LivingMemory 2.18.1 打上仓库里的 `patches\livingmemory-2.18.1-passive-idle.patch`（在 `astrbot_plugin_livingmemory` 插件目录下 `git apply <补丁路径>` 后重载插件）。前者让非触发消息也进桥接，后者让“只有群员发言、机器人没回复”的群会话在空闲 30 分钟后也能自动总结成长期记忆；没打补丁时非 @ 消息仍会进会话库，但不会自动沉淀成长记忆。
+>
 > 心理预期：教练润色要时间，这两件一加，**端到端一条回复要 20–60 秒**。家人聊天场景完全没问题；嫌慢看第 10 步。
 
 ## 第 7 步：装翻译插座（本项目适配器）
@@ -182,6 +184,8 @@ Copy-Item -Recurse dsh-wechat-phone\adapter\data-plugins\astrbot_wechat_phone_br
 平台类型的内部 id 是 `wechat_phone_bridge`，在 AstrBot 列表里显示为「微信群手机桥接 (WeChat Phone Bridge)」——找名字时按这几个字任一个都能对上。
 
 > **名单怎么填才不会装死**：采集器上报的会话标题是**规范化**过的（去掉空格、去掉群名尾巴上的成员数 `(12)`，因为那个数字每进一个人就变一次）。适配器两侧都会先做同样的规范化再比对，所以你把带空格/带成员数的原始群名粘进 `allowed_chats` 也能命中；`allowed_chats` 既可以写成 JSON 数组，也可以手打成 `A,B、C` 一个字符串，两种都吃。唯一要记住的是：**改了 `auto_accept` 或 `allowed_chats` 要重启 AstrBot**，平台实例是启动时读配置的。
+
+> 🧬 **同一人的改名 / OCR 变体会被拆成两个人？** 在 `<AstrBot工作目录>\data\wxb_sender_aliases.json` 放一个 JSON 对象，键是群里实际显示/OCR 读到的昵称，值是规范昵称，例如 `{"群友A（听歌）":"群友A","群友A的OCR错字":"群友A"}`。适配器启动时读取，把群消息的 `sender_id` 和 `nickname` 一起归一，日志会打印 `[wxb] loaded N sender alias(es)`；文件不存在则不启用，只对 group 消息生效。
 
 > 🔑 **门禁卡闭环（新手必踩，一次讲透）**：这个 token 有**两个存放点**，必须**逐字相同**：
 >
@@ -266,6 +270,7 @@ Set-Content -Path "<AstrBot目录>\logs\.bridge_token" -Value "<你在 AstrBot �
 | `home_chat` | ✅ | 常驻的那一个微信会话标题（群名或联系人名）；采集器**只读它、只写它** |
 | `bot_nicknames` | ✅ | 它在会话里可能被 @ 到的所有写法（含你给对方设的备注名） |
 | `wake_keywords` | ✅ | 触发转发的关键词（采集器侧一份；AstrBot 侧还有一份，两处要一致） |
+| `capture_all_group_messages` | 选填，默认 `false` | 开启后，非 @、无唤醒词的群消息也会以 `at=false` 转发给桥接，只供 LivingMemory 被动捕获和总结，**不会让机器人回复** |
 | `bridge_token` 或 `bridge_token_file` | ✅ 二选一 | 与 AstrBot 平台配置的 `token` 逐字一致 |
 | `serial` | 多设备时必填 | `adb devices` 第一列 |
 | `bridge_ws` | 默认即可 | `ws://127.0.0.1:6199` |
@@ -446,6 +451,15 @@ DSH 生态里存在一批 dsh-wechat-bridge（上游 Yuuyuko-uu，MIT；如 [tha
 | **翻旧聊天记录时它突然"延迟接话"**，把几小时前的旧消息当成刚到的回复了 | 人或引用跳转把窗口停在旧历史时，采集器分不清"看得见"和"刚发生"（2026-11-05 实机事故：滚回周二后六小时前的消息被连环作答） | 采集器现在会读微信自己的时间分隔标签（"昨天 / 星期二 18:32 / 11月3日"）给每条气泡挂上年龄：**丢游标先贴底重找、超 `live_max_age_s` 的一律不收割**；救援与巡检同样受认龄闸约束。离线习题 E13 已钉住 |
 
 ## 更新日志
+
+### v1.6.0（2026-12-31）
+
+**全量群聊捕获 + 群成员身份归一。**
+
+- 新增 `capture_all_group_messages`（默认 `false`）：非 @、无唤醒词的群消息也会以 `at=false` 转发给桥接；桥接不唤醒机器人，只交给 AstrBot / LivingMemory 被动捕获。非触发消息不进入 trigger 去重表、不占用 @ 的 6 秒间隔，也不会被回复。
+- 适配器新增可选 `data\wxb_sender_aliases.json`：启动时把群消息的 `sender_id` 和 `nickname` 一起从 OCR 变体归一到规范昵称，避免 LivingMemory 把同一个人的多个称呼拆成多个成员和档案；日志 `[wxb] loaded N sender alias(es)`。
+- 配套 LivingMemory 2.18.1 补丁 `patches/livingmemory-2.18.1-passive-idle.patch`：空闲总结增加“最后一条是群员发言”的群会话扫描，非 @ 闲聊在群安静 30 分钟后也能自动总结成长期记忆和成员档案。
+- 采集器配置示例和 README 同步；桥接版本 1.6.0。
 
 ### v1.5.0（2026-12-18）
 

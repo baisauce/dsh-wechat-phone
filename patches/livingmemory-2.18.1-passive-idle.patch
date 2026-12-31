@@ -1,0 +1,168 @@
+diff --git a/core/event_handler_modules/idle_summary.py b/core/event_handler_modules/idle_summary.py
+--- a/core/event_handler_modules/idle_summary.py
++++ b/core/event_handler_modules/idle_summary.py
+@@ -93,6 +93,7 @@
+     def __init__(self, reflection: MemoryReflection):
+         self._reflection = reflection
+         self._after_session_id = 0
++        self._after_passive_session_id = 0
+         self._inflight: asyncio.Task | None = None
+ 
+     async def poll(self) -> None:
+@@ -122,6 +123,29 @@
+         if len(rows) < _SESSIONS_PER_POLL:
+             self._after_session_id = 0
+ 
++        passive_rows = (
++            await self._reflection.conversation_manager.store.get_passive_idle_scan_page(
++                after_id=self._after_passive_session_id,
++                limit=_SESSIONS_PER_POLL,
++                cutoff=cutoff,
++                retry_before=idle_retry_before(),
++            )
++        )
++        for row in passive_rows:
++            if not self._reflection.has_reflection_capacity():
++                return
++            self._after_passive_session_id = row["id"]
++            if row["last_message_id"] is not None:
++                self._inflight = (
++                    await self._reflection.schedule_passive_idle_reflection(
++                        row["session_id"], row["last_message_id"]
++                    )
++                )
++                if self._inflight is not None:
++                    return
++        if len(passive_rows) < _SESSIONS_PER_POLL:
++            self._after_passive_session_id = 0
++
+     async def run(self) -> None:
+         while True:
+             try:
+diff --git a/core/event_handler_modules/memory_reflection.py b/core/event_handler_modules/memory_reflection.py
+--- a/core/event_handler_modules/memory_reflection.py
++++ b/core/event_handler_modules/memory_reflection.py
+@@ -23,6 +23,7 @@
+ )
+ from .idle_summary import (
+     IDLE_SUMMARY_ORIGIN_KEY,
++    IdleSummaryOrigin,
+     capture_idle_summary_origin,
+     idle_retry_before,
+     idle_summary_cutoff,
+@@ -676,6 +677,73 @@
+                     # Give other idle sessions a chance before another segment.
+                     await self._consume_reflection_segments(plan, segment_limit=1)
+ 
++    async def schedule_passive_idle_reflection(
++        self, session_id: str, last_message_id: int
++    ) -> asyncio.Task | None:
++        """Summarize passive group chatter even when the bot never replied."""
++        return await self._schedule_session_reflection(
++            session_id,
++            lambda: self._run_passive_idle_reflection(session_id, last_message_id),
++        )
++
++    async def _run_passive_idle_reflection(
++        self, session_id: str, last_message_id: int
++    ) -> None:
++        async with self._reflection_semaphore:
++            cutoff = idle_summary_cutoff(self.config_manager)
++            if cutoff is None or self._shutting_down:
++                return
++            manager = self.conversation_manager
++            revision = await self._read_session_revision(session_id)
++            last_message = await manager.store.get_last_message(session_id)
++            if last_message is None or last_message.id != last_message_id:
++                return
++            if last_message.role != "user" or last_message.timestamp > cutoff:
++                return
++            # Passive capture only feeds group chats. Keep private chats on the
++            # existing reply-driven path so we don't summarize an unanswered DM.
++            if not (
++                getattr(last_message, "group_id", None)
++                or "groupmessage" in session_id.casefold()
++                or "group_message" in session_id.casefold()
++                or ":group:" in session_id.casefold()
++            ):
++                return
++
++            origin = IdleSummaryOrigin(
++                unified_msg_origin=session_id,
++                adapter_id=session_id.partition(":")[0],
++                sender_id=str(last_message.sender_id or ""),
++                sender_name=str(last_message.sender_name or ""),
++                group_id="",
++                platform=str(last_message.platform or ""),
++            )
++            access = await resolve_event_memory_access(
++                self.config_manager, self.context, origin
++            )
++            if not access.allowed:
++                return
++            with adapter_access(self.config_manager, origin.adapter_id, write=True):
++                _, metadata = await manager.store.get_summary_state(session_id)
++                pending = metadata.get("pending_summary")
++                if pending and pending.get("failed_at", 0) > idle_retry_before():
++                    return
++                plan = await self._build_reflection_plan_for_cursor(
++                    session_id,
++                    revision,
++                    access.persona_id,
++                    access.channel_scope or access.scope or session_id,
++                )
++                if plan is None:
++                    return
++                logger.info(
++                    f"[{session_id}] 被动群聊空闲补总结：最新消息是群员发言，"
++                    f"开始总结窗口 [{plan.start_index}:{plan.end_index}]"
++                )
++                latest = await manager.store.get_last_message(session_id)
++                if latest is not None and latest.id == last_message_id:
++                    await self._consume_reflection_segments(plan, segment_limit=1)
++
+     async def _schedule_session_reflection(
+         self, session_id: str, run: Callable[[], Coroutine[Any, Any, None]]
+     ) -> asyncio.Task | None:
+diff --git a/storage/conversation_store.py b/storage/conversation_store.py
+--- a/storage/conversation_store.py
++++ b/storage/conversation_store.py
+@@ -271,6 +271,38 @@
+         ) as cursor:
+             return await cursor.fetchall()
+ 
++    async def get_passive_idle_scan_page(
++        self, *, after_id: int, limit: int, cutoff: float, retry_before: float
++    ) -> list[aiosqlite.Row]:
++        """Sessions whose newest message is member chatter with no bot reply yet.
++
++        Passive group capture stores unaddressed messages immediately. Without a
++        bot reply the normal reflection path never runs, so the idle monitor
++        also asks for these sessions and summarizes them once they have been
++        quiet for the configured idle window.
++        """
++        async with self.connection.execute(
++            """
++            SELECT s.id, s.session_id,
++              CASE WHEN s.last_active_at <= :cutoff
++                AND s.message_count - COALESCE(json_extract(s.metadata, '$.last_summarized_index'), 0) >= 2
++                AND COALESCE(json_extract(s.metadata, '$.pending_summary.failed_at'), 0) <= :retry_before
++              THEN (
++                SELECT CASE WHEN m.role = 'user' THEN m.id END
++                FROM messages m WHERE m.session_id = s.session_id
++                ORDER BY m.timestamp DESC, m.id DESC LIMIT 1
++              ) END AS last_message_id
++            FROM sessions s WHERE s.id > :after_id ORDER BY s.id LIMIT :limit
++            """,
++            {
++                "after_id": after_id,
++                "limit": limit,
++                "cutoff": cutoff,
++                "retry_before": retry_before,
++            },
++        ) as cursor:
++            return await cursor.fetchall()
++
+     async def get_recent_sessions(self, limit: int = 10) -> list[Session]:
+         """
+         获取最近活跃的会话
